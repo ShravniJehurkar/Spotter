@@ -99,11 +99,6 @@ class RouteAnalysisView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        except APIServiceError as exc:
-            return Response(
-                {"error": str(exc)},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
         except (APIServiceError, WeatherAPIError) as exc:
             return Response(
                 {"error": str(exc)},
