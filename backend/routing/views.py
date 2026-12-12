@@ -1,0 +1,111 @@
+from datetime import datetime
+from weather.services import WeatherAPIError
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+
+from .services import (
+    geocode_location,
+    get_alternative_routes,
+    APIServiceError,
+)
+from .processor import process_routes
+
+
+class RouteSearchView(APIView):
+
+    def post(self, request):
+        origin_name = request.data.get("origin")
+        destination_name = request.data.get("destination")
+
+        if not origin_name or not destination_name:
+            return Response(
+                {"error": "Origin and destination are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            origin = geocode_location(origin_name)
+            destination = geocode_location(destination_name)
+
+            routes = get_alternative_routes(
+                origin["latitude"],
+                origin["longitude"],
+                destination["latitude"],
+                destination["longitude"],
+            )
+
+            return Response({
+                "origin": origin,
+                "destination": destination,
+                "routes": routes,
+                "route_count": len(routes),
+            })
+
+        except APIServiceError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+
+class RouteAnalysisView(APIView):
+
+    def post(self, request):
+        origin_name = request.data.get("origin")
+        destination_name = request.data.get("destination")
+        departure_time = request.data.get("departure_time")
+        load_weight = request.data.get("load_weight")
+        interval_miles = request.data.get("interval_miles", 25)
+
+        if not all([origin_name, destination_name, departure_time]):
+            return Response(
+                {"error": "Origin, destination and departure time are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            load_weight = float(load_weight)
+            interval_miles = int(interval_miles)
+
+            if load_weight <= 0:
+                raise ValueError("Load weight must be positive.")
+
+            if interval_miles not in (10, 25, 50):
+                raise ValueError("Interval must be 10, 25 or 50 miles.")
+
+            departure = datetime.fromisoformat(departure_time)
+
+            origin = geocode_location(origin_name)
+            destination = geocode_location(destination_name)
+
+            result = process_routes(
+                origin=origin,
+                destination=destination,
+                departure_time=departure,
+                load_weight=load_weight,
+                interval_miles=interval_miles,
+            )
+
+            return Response({
+                "origin": origin,
+                "destination": destination,
+                **result,
+            })
+
+        except (ValueError, TypeError) as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        except APIServiceError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except (APIServiceError, WeatherAPIError) as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
