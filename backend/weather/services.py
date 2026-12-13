@@ -2,6 +2,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import requests
 import time
+import os
 import threading
 import logging
 from timezonefinder import TimezoneFinder
@@ -12,20 +13,18 @@ from typing import Any
 
 timezone_finder = TimezoneFinder(in_memory=True)
 
-OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-logger = logging.getLogger(__name__)
-# Fetch sufficient provider data for checkpoint ETAs.
-API_FORECAST_DAYS = 5
+WEATHERAPI_URL = "https://api.weatherapi.com/v1/forecast.json"
+WEATHERAPI_KEY = os.getenv("WEATHERAPI_KEY")
 
-# The dashboard forecast timeline is strictly 0–48 hours from departure.
 FORECAST_HOURS = 48
+API_FORECAST_DAYS = 3
+FORECAST_CACHE_SECONDS = 3600
 
-FORECAST_CACHE_SECONDS = 1800
-
-
-BATCH_SIZE = 10
-MAX_RETRIES = 3
+BATCH_SIZE = 1
+MAX_RETRIES = 2
 WEATHER_REQUEST_LOCK = threading.Lock()
+
+logger = logging.getLogger(__name__)
 
 
 class WeatherAPIError(Exception):
@@ -95,121 +94,146 @@ def convert_origin_local_to_utc(departure_time, origin):
     return departure_time.replace(tzinfo=origin_timezone).astimezone(timezone.utc)
 
 
-def _build_forecasts(hourly):
-    """Convert Open-Meteo hourly data into Spotter forecast records."""
+def _build_forecasts(data):
+    """Convert WeatherAPI hourly data into Spotter forecast records."""
 
-    if not hourly or not hourly.get("time"):
+    try:
+        forecast_days = data["forecast"]["forecastday"]
+    except (KeyError, TypeError):
+        raise WeatherAPIError("WeatherAPI returned invalid forecast data.")
+
+    forecasts = []
+
+    for day in forecast_days:
+        for hour in day.get("hour", []):
+            forecasts.append(
+                {
+                    "time": datetime.strptime(
+                        hour["time"], "%Y-%m-%d %H:%M"
+                    ).isoformat(),
+                    "wind_mph": float(hour.get("wind_mph") or 0),
+                    "rain_inches": float(hour.get("precip_in") or 0),
+                    "snow_inches": float(hour.get("snow_cm") or 0) / 2.54,
+                }
+            )
+
+    if not forecasts:
         raise WeatherAPIError("Weather forecast unavailable.")
 
-    required_fields = (
-        "wind_speed_10m",
-        "rain",
-        "snowfall",
-    )
+    return forecasts
 
-    for field in required_fields:
-        if field not in hourly:
-            raise WeatherAPIError(f"Weather response is missing {field}.")
 
-        if len(hourly[field]) != len(hourly["time"]):
-            raise WeatherAPIError(f"Incomplete hourly weather data for {field}.")
+def _fetch_weather_forecast(latitude, longitude):
+    """Fetch hourly WeatherAPI data and normalize timestamps to UTC."""
 
-    return [
-        {
-            "time": timestamp,
-            "wind_mph": hourly["wind_speed_10m"][index],
-            "rain_inches": hourly["rain"][index],
-            "snow_inches": hourly["snowfall"][index],
-        }
-        for index, timestamp in enumerate(hourly["time"])
-    ]
+    if not WEATHERAPI_KEY:
+        raise WeatherAPIError("WeatherAPI key is not configured.")
+
+    try:
+        response = requests.get(
+            WEATHERAPI_URL,
+            params={
+                "key": WEATHERAPI_KEY,
+                "q": f"{latitude},{longitude}",
+                "days": API_FORECAST_DAYS,
+                "aqi": "no",
+                "alerts": "no",
+            },
+            timeout=(5, 20),
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        if "error" in data:
+            raise WeatherAPIError(
+                f"WeatherAPI error: {data['error'].get('message', 'Unknown error')}"
+            )
+
+        forecasts = _build_forecasts(data)
+
+        timezone_name = data["location"]["tz_id"]
+        location_timezone = ZoneInfo(timezone_name)
+
+        for forecast in forecasts:
+            local_time = datetime.fromisoformat(forecast["time"])
+            forecast["time"] = (
+                local_time.replace(tzinfo=location_timezone)
+                .astimezone(timezone.utc)
+                .isoformat()
+            )
+
+        return forecasts
+
+    except requests.RequestException as exc:
+        logger.exception("WeatherAPI request failed.")
+        raise WeatherAPIError(f"Weather request failed: {exc}") from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.exception("Invalid WeatherAPI response.")
+        raise WeatherAPIError("WeatherAPI returned invalid forecast data.") from exc
 
 
 def _weather_cache_key(latitude, longitude):
     return f"spotter_weather_5d_" f"{latitude:.4f}_{longitude:.4f}"
 
 
-
-def get_weather_forecast(latitude: float, longitude: float) -> dict:
-    """Fetch and cache hourly weather using the shared Redis lock."""
+def _get_or_fetch_forecast(latitude, longitude):
+    """Retrieve cached weather or fetch it from WeatherAPI."""
 
     key = _weather_cache_key(latitude, longitude)
     forecasts = cache.get(key)
 
-    if forecasts is None:
-        redis_lock: Any = getattr(cache, "lock", None)
-        lock: Any
-        if callable(redis_lock):
-            lock = redis_lock(
-                "spotter_open_meteo_global_lock",
-                timeout=240,
-                blocking_timeout=5,
+    if forecasts is not None:
+        return forecasts
+
+    redis_lock = getattr(cache, "lock", None)
+    lock: Any
+
+    if callable(redis_lock):
+        lock = redis_lock(
+            "spotter_weatherapi_global_lock",
+            timeout=240,
+            blocking_timeout=30,
+        )
+    else:
+        lock = WEATHER_REQUEST_LOCK
+
+    acquired = False
+
+    try:
+        acquired = lock.acquire(blocking=True)
+
+        if not acquired:
+            raise WeatherAPIError(
+                "Weather data is currently being fetched. " "Please try again shortly."
             )
-        else:
-            lock = WEATHER_REQUEST_LOCK
 
-        acquired = False
+        # Another request may have populated the cache.
+        forecasts = cache.get(key)
 
-        try:
-            acquired = lock.acquire(blocking=True)
+        if forecasts is None:
+            forecasts = _fetch_weather_forecast(
+                latitude,
+                longitude,
+            )
 
-            if not acquired:
-                raise WeatherAPIError(
-                    "Weather data is currently being fetched. "
-                    "Please try again shortly."
-                )
+            cache.set(
+                key,
+                forecasts,
+                FORECAST_CACHE_SECONDS,
+            )
 
-            # Recheck after acquiring the shared lock.
-            forecasts = cache.get(key)
+        return forecasts
 
-            if forecasts is None:
-                try:
-                    response = requests.get(
-                        OPEN_METEO_URL,
-                        params={
-                            "latitude": latitude,
-                            "longitude": longitude,
-                            "hourly": "wind_speed_10m,rain,snowfall",
-                            "wind_speed_unit": "mph",
-                            "precipitation_unit": "inch",
-                            "timeformat": "iso8601",
-                            "timezone": "UTC",
-                            "forecast_days": API_FORECAST_DAYS,
-                        },
-                        timeout=(5, 15),
-                    )
+    finally:
+        if acquired:
+            lock.release()
 
-                    if response.status_code == 429:
-                        logger.error(
-                            "Open-Meteo 429 in get_weather_forecast. "
-                            "Retry-After=%s, Response=%s",
-                            response.headers.get("Retry-After"),
-                            response.text[:500],
-                        )
-                        raise WeatherAPIError(
-                            "Weather service is temporarily rate-limited. "
-                            "Please try again shortly."
-                        )
 
-                    response.raise_for_status()
-                    data = response.json()
+def get_weather_forecast(latitude: float, longitude: float) -> dict:
+    """Fetch and cache hourly weather for one location."""
 
-                except requests.RequestException as exc:
-                    raise WeatherAPIError(
-                        f"Weather request failed: {exc}"
-                    ) from exc
-
-                forecasts = _build_forecasts(data.get("hourly"))
-
-                cache.set(
-                    key,
-                    forecasts,
-                    FORECAST_CACHE_SECONDS,
-                )
-
-        finally:
-            if acquired:
-                lock.release()
+    forecasts = _get_or_fetch_forecast(latitude, longitude)
 
     return {
         "latitude": latitude,
@@ -219,158 +243,21 @@ def get_weather_forecast(latitude: float, longitude: float) -> dict:
 
 
 def get_weather_for_checkpoints(checkpoints):
-    """Fetch checkpoint weather using shared Redis caching and retries."""
+    """Fetch cached WeatherAPI forecasts for route checkpoints."""
 
     if not checkpoints:
         return []
 
-    checkpoint_keys = []
-    missing_locations = {}
+    results = []
 
     for checkpoint in checkpoints:
         latitude = float(checkpoint["latitude"])
         longitude = float(checkpoint["longitude"])
 
-        key = _weather_cache_key(latitude, longitude)
-        checkpoint_keys.append(key)
-
-        if cache.get(key) is None:
-            missing_locations.setdefault(
-                key,
-                (latitude, longitude),
-            )
-
-    locations = list(missing_locations.items())
-
-    for start in range(0, len(locations), BATCH_SIZE):
-        batch = locations[start : start + BATCH_SIZE]
-
-        # A shared Redis lock prevents multiple Gunicorn workers
-        # from fetching the same batch simultaneously.
-        lock_key = "spotter_open_meteo_global_lock"
-        redis_lock: Any = getattr(cache, "lock", None)
-        lock: Any
-
-        if callable(redis_lock):
-            lock = redis_lock(
-                lock_key,
-                timeout=240,
-                blocking_timeout=5,
-            )
-        else:
-            lock = WEATHER_REQUEST_LOCK
-
-        acquired = False
-
-        try:
-            if redis_lock:
-                acquired = lock.acquire(blocking=True)
-                if not acquired:
-                    raise WeatherAPIError(
-                        "Weather data is currently being fetched. "
-                        "Please try again shortly."
-                    )
-            else:
-                lock.acquire()
-                acquired = True
-
-            # Another worker may have populated the cache while
-            # this request was waiting for the lock.
-            batch = [
-                (key, coordinates)
-                for key, coordinates in batch
-                if cache.get(key) is None
-            ]
-
-            if not batch:
-                continue
-
-            latitudes = ",".join(str(item[1][0]) for item in batch)
-            longitudes = ",".join(str(item[1][1]) for item in batch)
-
-            params = {
-                "latitude": latitudes,
-                "longitude": longitudes,
-                "hourly": "wind_speed_10m,rain,snowfall",
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "timeformat": "iso8601",
-                "timezone": "UTC",
-                "forecast_days": API_FORECAST_DAYS,
-            }
-
-            data = None
-
-            for attempt in range(MAX_RETRIES):
-                try:
-                    response = requests.get(
-                        OPEN_METEO_URL,
-                        params=params,
-                        timeout=(5, 15),
-                    )
-
-                    # Do not keep a Gunicorn worker sleeping
-                    # when the weather provider rate-limits us.
-                    if response.status_code == 429:
-                        logger.error(
-                            "Open-Meteo 429 in get_weather_for_checkpoint "
-                            "Retry-After=%s, Response=%s",
-                            response.headers.get("Retry-After"),
-                            response.text[:500],
-                        )
-                        raise WeatherAPIError(
-                            "Weather service is temporarily rate-limited. "
-                            "Please try again shortly."
-                        )
-
-                    if response.status_code in (500, 502, 503, 504):
-                        if attempt == MAX_RETRIES - 1:
-                            response.raise_for_status()
-
-                        time.sleep(1 * (2**attempt))
-                        continue
-
-                    response.raise_for_status()
-                    data = response.json()
-                    break
-
-                except requests.RequestException as exc:
-                    if attempt == MAX_RETRIES - 1:
-                        raise WeatherAPIError(
-                            f"Weather request failed after "
-                            f"{MAX_RETRIES} attempts: {exc}"
-                        ) from exc
-
-                    time.sleep(1 * (2**attempt))
-
-            if isinstance(data, dict):
-                data = [data]
-
-            if not isinstance(data, list) or len(data) != len(batch):
-                raise WeatherAPIError(
-                    "Weather API returned an unexpected number of locations."
-                )
-
-            for (key, _), location_data in zip(batch, data):
-                forecasts = _build_forecasts(location_data.get("hourly"))
-
-                cache.set(
-                    key,
-                    forecasts,
-                    FORECAST_CACHE_SECONDS,
-                )
-
-        finally:
-            if acquired:
-                lock.release()
-
-    results = []
-
-    for checkpoint, key in zip(checkpoints, checkpoint_keys):
-        forecasts = cache.get(key)
-
-        if forecasts is None:
-            raise WeatherAPIError("Cached weather forecast could not be retrieved.")
+        forecasts = _get_or_fetch_forecast(
+            latitude,
+            longitude,
+        )
 
         results.append(
             {

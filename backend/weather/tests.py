@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -16,14 +17,32 @@ class WeatherServiceTests(SimpleTestCase):
 
     def setUp(self):
         self.hourly_data = {
-            "time": [
-                "2026-12-13T08:00",
-                "2026-12-13T09:00",
-                "2026-12-13T10:00",
-            ],
-            "wind_speed_10m": [20, 30, 40],
-            "rain": [0.0, 0.15, 0.30],
-            "snowfall": [0.0, 0.5, 1.0],
+            "forecast": {
+                "forecastday": [
+                    {
+                        "hour": [
+                            {
+                                "time": "2026-12-13 08:00",
+                                "wind_mph": 20,
+                                "precip_in": 0.0,
+                                "snow_cm": 0.0,
+                            },
+                            {
+                                "time": "2026-12-13 09:00",
+                                "wind_mph": 30,
+                                "precip_in": 0.15,
+                                "snow_cm": 1.27,
+                            },
+                            {
+                                "time": "2026-12-13 10:00",
+                                "wind_mph": 40,
+                                "precip_in": 0.30,
+                                "snow_cm": 2.54,
+                            },
+                        ]
+                    }
+                ]
+            }
         }
 
     def test_build_forecasts(self):
@@ -32,7 +51,7 @@ class WeatherServiceTests(SimpleTestCase):
         self.assertEqual(len(forecasts), 3)
         self.assertEqual(forecasts[0]["wind_mph"], 20)
         self.assertEqual(forecasts[1]["rain_inches"], 0.15)
-        self.assertEqual(forecasts[2]["snow_inches"], 1.0)
+        self.assertAlmostEqual(forecasts[2]["snow_inches"], 1.0)
 
     def test_build_forecasts_rejects_missing_data(self):
         with self.assertRaises(WeatherAPIError):

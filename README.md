@@ -6,15 +6,15 @@ Spotter is a full-stack web application designed to help truck drivers make info
 
 ## Key Features
 
-- **Multi-Route Generation:** Generates up to three alternative routes between an origin and destination.
-- **Weather-Aware Routing:** Retrieves weather forecasts along the selected routes.
+- **Multi-Route Generation:** Generates up to three alternative routes between an origin and destination, depending on routing provider availability.
+- **Weather-Aware Routing:** Retrieves hourly weather forecasts along the available routes.
 - **Checkpoint-Based Analysis:** Evaluates weather conditions at configurable distance intervals of 10, 25, or 50 miles.
 - **ETA-Based Weather Analysis:** Associates forecast conditions with the estimated arrival time at each checkpoint.
 - **Load-Aware Risk Assessment:** Considers truck cargo weight when evaluating weather-related driving risks.
 - **Intelligent Route Recommendation:** Ranks available routes based on severe weather exposure, high-risk exposure, average risk, and travel time.
 - **Interactive Map:** Displays route alternatives, checkpoints, risk levels, and route information.
 - **Weather Heatmap:** Visualizes weather conditions along the route corridor.
-- **48-Hour Forecast Timeline:** Allows users to explore forecast conditions from departure through the next 48 hours.
+- **48-Hour Forecast Timeline:** Allows users to explore forecast conditions across the next 48 hours.
 - **Route Analytics:** Presents route risk summaries and weather-related insights.
 
 ## Technology Stack
@@ -26,10 +26,12 @@ Spotter is a full-stack web application designed to help truck drivers make info
 | Mapping | MapLibre GL JS |
 | Map Tiles | OpenFreeMap, Esri World Imagery |
 | Backend | Python, Django, Django REST Framework |
-| Routing | Valhalla |
-| Weather Data | Open-Meteo |
+| Routing | MapMap API |
+| Weather Data | WeatherAPI.com |
 | Geocoding | OpenStreetMap Nominatim |
-| Database | SQLite |
+| Database | SQLite locally; database configured through `DATABASE_URL` in production |
+| Caching | Redis |
+| Static File Serving | WhiteNoise |
 | Testing | Django Test Framework, TypeScript |
 
 ## Application Architecture
@@ -37,29 +39,29 @@ Spotter is a full-stack web application designed to help truck drivers make info
 The application follows a frontend-backend architecture.
 
 ```text
-                 SPOTTER
-                    |
-          +---------+---------+
-          |                   |
-       FRONTEND             BACKEND
-          |                   |
-     React + Vite           Django
-          |                   |
-     User Inputs          REST APIs
-          |                   |
-          |          +--------+--------+
-          |          |        |        |
-          |       Routing  Weather   Risk Engine
-          |          |        |        |
-          |       Valhalla Open-Meteo  Risk Rules
-          |          |        |        |
-          +----------+--------+--------+
-                    |
-             Route Analysis
-                    |
-          Recommended Safe Route
-                    |
-             Interactive Map
+                         SPOTTER
+                            |
+                 +----------+----------+
+                 |                     |
+              FRONTEND               BACKEND
+                 |                     |
+           React + Vite              Django
+                 |                     |
+            User Inputs             REST APIs
+                 |                     |
+                 |          +----------+----------+
+                 |          |          |          |
+                 |       Routing    Weather    Risk Engine
+                 |          |          |          |
+                 |       MapMap    WeatherAPI   Risk Rules
+                 |          |          |          |
+                 +----------+----------+----------+
+                            |
+                     Route Analysis
+                            |
+                  Route Recommendation
+                            |
+                    Interactive Map
 ```
 
 ## Risk Assessment
@@ -157,7 +159,7 @@ spotter/
 
 ```bash
 git clone https://github.com/ShravniJehurkar/Spotter.git
-cd spotter
+cd Spotter
 ```
 
 ### 2. Set Up the Backend
@@ -181,6 +183,24 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
+Create a `.env` file inside the `backend` directory and configure the required environment variables.
+
+```env
+DJANGO_SECRET_KEY=your_django_secret_key
+DJANGO_DEBUG=True
+DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1
+CORS_ALLOWED_ORIGINS=http://localhost:5173
+
+WEATHERAPI_KEY=your_weatherapi_key
+MAPMAP_API_KEY=your_mapmap_api_key
+
+REDIS_URL=your_redis_url
+```
+
+`DATABASE_URL` is optional for local development. When configured, Django uses the database specified by that URL; otherwise, it uses SQLite.
+
+**Important:** Replace the placeholder values with your own credentials. Never commit `.env` files or expose API keys in the repository.
+
 Apply database migrations:
 
 ```bash
@@ -197,9 +217,13 @@ Backend runs at:
 
 `http://127.0.0.1:8000/`
 
+Health check:
+
+`http://127.0.0.1:8000/api/health/`
+
 ### 3. Set Up the Frontend
 
-Open another terminal:
+Open another terminal and navigate to the frontend directory:
 
 ```bash
 cd frontend
@@ -209,6 +233,12 @@ Install dependencies:
 
 ```bash
 npm install
+```
+
+Create a `.env` file inside `frontend`:
+
+```env
+VITE_API_BASE_URL=http://127.0.0.1:8000/api
 ```
 
 Start the development server:
@@ -239,46 +269,26 @@ npm run build
 
 The backend integrates routing, weather forecasting, checkpoint processing, and risk evaluation to generate route recommendations.
 
-## External Data Sources
+## External Data Sources and Integrations
 
-Spotter uses the following services:
+- **MapMap API:** Provides route generation and alternative route information.
+- **WeatherAPI.com:** Supplies hourly weather forecasts used for checkpoint analysis and the 48-hour forecast timeline.
+- **OpenStreetMap Nominatim:** Provides geographic search and geocoding.
+- **OpenFreeMap:** Provides map tiles for interactive route visualization.
+- **Esri World Imagery:** Provides satellite map imagery.
 
-- **Valhalla:** Route generation and alternative route information.
-- **Open-Meteo:** Weather forecasts and hourly weather data.
-- **OpenStreetMap Nominatim:** Geographic search and geocoding.
-- **OpenFreeMap:** Map visualization and road map tiles.
-- **Esri World Imagery:** Satellite map imagery.
+Service availability, route alternatives, and forecast coverage depend on the respective providers and their API limits.
 
-These integrations use publicly accessible services. Availability and forecast coverage depend on the respective providers.
+## Deployment
 
-## Testing
+Spotter is deployed using Render.
 
-Run backend tests:
+| Component | Deployment |
+|---|---|
+| Frontend | [Spotter Web Application](https://spotter-1-49a5.onrender.com/) |
+| Backend | [Spotter Backend](https://spotter-backend-cer4.onrender.com/) |
+| Backend Health Check | [API Health](https://spotter-backend-cer4.onrender.com/api/health/) |
 
-```bash
-cd backend
-python manage.py test
-```
+The frontend communicates with the deployed backend through the `VITE_API_BASE_URL` environment variable.
 
-Run frontend type checking and production build:
-
-```bash
-cd frontend
-npm run build
-```
-
-## Design Goals
-
-Spotter is designed around three primary objectives:
-
-1. **Safety First:** Prioritize weather-related driving safety over simply choosing the shortest route.
-2. **Data-Driven Decisions:** Combine route information, weather forecasts, cargo weight, and estimated arrival times.
-3. **Actionable Visualization:** Present route risks and forecast information through an interactive map and clear analytics.
-
-## Future Improvements
-
-- Historical weather-based route analysis.
-- More advanced predictive risk modeling.
-- Additional routing and weather data providers.
-- Automated route monitoring and weather alerts.
-- Expanded truck-specific safety constraints.
+Production configuration uses environment variables for Django settings, external API credentials, database connectivity
