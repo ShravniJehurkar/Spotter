@@ -3,7 +3,6 @@ from zoneinfo import ZoneInfo
 import requests
 import time
 import threading
-import hashlib
 from timezonefinder import TimezoneFinder
 from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
@@ -129,42 +128,81 @@ def _weather_cache_key(latitude, longitude):
     return f"spotter_weather_5d_" f"{latitude:.4f}_{longitude:.4f}"
 
 
-def get_weather_forecast(latitude: float, longitude: float) -> dict:
-    """Fetch and cache hourly weather for one location."""
-    key = _weather_cache_key(latitude, longitude)
 
+def get_weather_forecast(latitude: float, longitude: float) -> dict:
+    """Fetch and cache hourly weather using the shared Redis lock."""
+
+    key = _weather_cache_key(latitude, longitude)
     forecasts = cache.get(key)
 
     if forecasts is None:
-        try:
-            response = requests.get(
-                OPEN_METEO_URL,
-                params={
-                    "latitude": latitude,
-                    "longitude": longitude,
-                    "hourly": "wind_speed_10m,rain,snowfall",
-                    "wind_speed_unit": "mph",
-                    "precipitation_unit": "inch",
-                    "timeformat": "iso8601",
-                    "timezone": "UTC",
-                    "forecast_days": API_FORECAST_DAYS,
-                },
-                timeout=30,
+        redis_lock: Any = getattr(cache, "lock", None)
+        lock: Any
+        if callable(redis_lock):
+            lock = redis_lock(
+                "spotter_open_meteo_global_lock",
+                timeout=240,
+                blocking_timeout=5,
             )
+        else:
+            lock = WEATHER_REQUEST_LOCK
 
-            response.raise_for_status()
-            data = response.json()
+        acquired = False
 
-        except requests.RequestException as exc:
-            raise WeatherAPIError(f"Weather request failed: {exc}") from exc
+        try:
+            acquired = lock.acquire(blocking=True)
 
-        forecasts = _build_forecasts(data.get("hourly"))
+            if not acquired:
+                raise WeatherAPIError(
+                    "Weather data is currently being fetched. "
+                    "Please try again shortly."
+                )
 
-        cache.set(
-            key,
-            forecasts,
-            FORECAST_CACHE_SECONDS,
-        )
+            # Recheck after acquiring the shared lock.
+            forecasts = cache.get(key)
+
+            if forecasts is None:
+                try:
+                    response = requests.get(
+                        OPEN_METEO_URL,
+                        params={
+                            "latitude": latitude,
+                            "longitude": longitude,
+                            "hourly": "wind_speed_10m,rain,snowfall",
+                            "wind_speed_unit": "mph",
+                            "precipitation_unit": "inch",
+                            "timeformat": "iso8601",
+                            "timezone": "UTC",
+                            "forecast_days": API_FORECAST_DAYS,
+                        },
+                        timeout=(5, 15),
+                    )
+
+                    if response.status_code == 429:
+                        raise WeatherAPIError(
+                            "Weather service is temporarily rate-limited. "
+                            "Please try again shortly."
+                        )
+
+                    response.raise_for_status()
+                    data = response.json()
+
+                except requests.RequestException as exc:
+                    raise WeatherAPIError(
+                        f"Weather request failed: {exc}"
+                    ) from exc
+
+                forecasts = _build_forecasts(data.get("hourly"))
+
+                cache.set(
+                    key,
+                    forecasts,
+                    FORECAST_CACHE_SECONDS,
+                )
+
+        finally:
+            if acquired:
+                lock.release()
 
     return {
         "latitude": latitude,
@@ -202,9 +240,7 @@ def get_weather_for_checkpoints(checkpoints):
 
         # A shared Redis lock prevents multiple Gunicorn workers
         # from fetching the same batch simultaneously.
-        batch_id = "|".join(sorted(key for key, _ in batch))
-        lock_hash = hashlib.sha256(batch_id.encode("utf-8")).hexdigest()[:24]
-        lock_key = f"spotter_weather_lock_{lock_hash}"
+        lock_key = "spotter_open_meteo_global_lock"
         redis_lock: Any = getattr(cache, "lock", None)
         lock: Any
 
@@ -212,7 +248,7 @@ def get_weather_for_checkpoints(checkpoints):
             lock = redis_lock(
                 lock_key,
                 timeout=240,
-                blocking_timeout=60,
+                blocking_timeout=5,
             )
         else:
             lock = WEATHER_REQUEST_LOCK
