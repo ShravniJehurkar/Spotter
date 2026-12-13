@@ -1,3 +1,4 @@
+
 from datetime import datetime
 
 from .checkpoint import generate_checkpoints, add_checkpoint_etas
@@ -19,12 +20,14 @@ def process_routes(
     interval_miles: int = 25,
 ) -> dict:
     """
-    Process alternative routes through weather and risk analysis.
+    Process alternative routes using shared weather retrieval.
     """
+
     departure_time = convert_origin_local_to_utc(
         departure_time,
         origin,
     )
+
     routes = get_alternative_routes(
         origin["latitude"],
         origin["longitude"],
@@ -32,8 +35,13 @@ def process_routes(
         destination["longitude"],
     )
 
-    processed_routes = []
+    if not routes:
+        raise ValueError("No routes available for analysis.")
 
+    checkpoint_groups = []
+    all_checkpoints = []
+
+    # Step 1: Generate checkpoints for every route.
     for route in routes:
         checkpoint_data = generate_checkpoints(
             route["geometry"],
@@ -47,15 +55,35 @@ def process_routes(
             route["duration_minutes"],
         )
 
-        checkpoints = attach_weather_to_checkpoints(
-            checkpoint_data["checkpoints"],
-            departure_time,
-        )
+        checkpoints = checkpoint_data["checkpoints"]
 
-        checkpoints = attach_risk_to_checkpoints(
-            checkpoints,
-            load_weight,
-        )
+        checkpoint_groups.append(checkpoints)
+        all_checkpoints.extend(checkpoints)
+
+    # Step 2: Fetch weather once for all route checkpoints.
+    all_checkpoints = attach_weather_to_checkpoints(
+        all_checkpoints,
+        departure_time,
+    )
+
+    # Step 3: Calculate risk for all checkpoints.
+    all_checkpoints = attach_risk_to_checkpoints(
+        all_checkpoints,
+        load_weight,
+    )
+
+    # Step 4: Distribute processed checkpoints back to routes.
+    processed_routes = []
+    offset = 0
+
+    for route, original_checkpoints in zip(routes, checkpoint_groups):
+        checkpoint_count = len(original_checkpoints)
+
+        checkpoints = all_checkpoints[
+            offset:offset + checkpoint_count
+        ]
+
+        offset += checkpoint_count
 
         metrics_input = [
             {
@@ -75,6 +103,7 @@ def process_routes(
             }
         )
 
+    # Step 5: Rank routes.
     ranked_routes = rank_routes(processed_routes)
 
     for index, route in enumerate(ranked_routes):

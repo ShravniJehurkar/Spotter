@@ -21,7 +21,7 @@ FORECAST_HOURS = 48
 FORECAST_CACHE_SECONDS = 1800
 
 
-BATCH_SIZE = 5
+BATCH_SIZE = 10
 MAX_RETRIES = 3
 WEATHER_REQUEST_LOCK = threading.Lock()
 
@@ -199,7 +199,7 @@ def get_weather_for_checkpoints(checkpoints):
                     response = requests.get(
                         OPEN_METEO_URL,
                         params=params,
-                        timeout=60,
+                        timeout=20,
                     )
 
                     if response.status_code == 429:
