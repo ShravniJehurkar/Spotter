@@ -3,11 +3,12 @@ from zoneinfo import ZoneInfo
 import requests
 import time
 import threading
-
+import hashlib
 from timezonefinder import TimezoneFinder
 from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
-
+from email.utils import parsedate_to_datetime
+from typing import Any
 timezone_finder = TimezoneFinder(in_memory=True)
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -25,8 +26,30 @@ BATCH_SIZE = 10
 MAX_RETRIES = 3
 WEATHER_REQUEST_LOCK = threading.Lock()
 
+
 class WeatherAPIError(Exception):
     pass
+
+
+def _get_retry_delay(response, attempt):
+    """Calculate a safe retry delay using Retry-After when available."""
+    retry_after = response.headers.get("Retry-After")
+
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 1), 120)
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after)
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=timezone.utc)
+
+                delay = (retry_time - datetime.now(timezone.utc)).total_seconds()
+                return min(max(delay, 1), 120)
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    return 10 * (2**attempt)
 
 
 def get_location_timezone(latitude, longitude):
@@ -150,7 +173,7 @@ def get_weather_forecast(latitude: float, longitude: float) -> dict:
 
 
 def get_weather_for_checkpoints(checkpoints):
-    """Fetch checkpoint weather in cached, retryable batches."""
+    """Fetch checkpoint weather using shared Redis caching and retries."""
 
     if not checkpoints:
         return []
@@ -163,7 +186,6 @@ def get_weather_for_checkpoints(checkpoints):
         longitude = float(checkpoint["longitude"])
 
         key = _weather_cache_key(latitude, longitude)
-
         checkpoint_keys.append(key)
 
         if cache.get(key) is None:
@@ -177,23 +199,64 @@ def get_weather_for_checkpoints(checkpoints):
     for start in range(0, len(locations), BATCH_SIZE):
         batch = locations[start : start + BATCH_SIZE]
 
-        latitudes = ",".join(str(item[1][0]) for item in batch)
+        # A shared Redis lock prevents multiple Gunicorn workers
+        # from fetching the same batch simultaneously.
+        batch_id = "|".join(sorted(key for key, _ in batch))
+        lock_hash = hashlib.sha256(batch_id.encode("utf-8")).hexdigest()[:24]
+        lock_key = f"spotter_weather_lock_{lock_hash}"
+        redis_lock: Any = getattr(cache, "lock", None)
+        lock: Any
+        
+        if callable(redis_lock):
+            lock = redis_lock(
+                lock_key,
+                timeout=240,
+                blocking_timeout=60,
+            )
+        else:
+            lock = WEATHER_REQUEST_LOCK
 
-        longitudes = ",".join(str(item[1][1]) for item in batch)
+        acquired = False
 
-        params = {
-            "latitude": latitudes,
-            "longitude": longitudes,
-            "hourly": "wind_speed_10m,rain,snowfall",
-            "wind_speed_unit": "mph",
-            "precipitation_unit": "inch",
-            "timeformat": "iso8601",
-            "timezone": "UTC",
-            "forecast_days": API_FORECAST_DAYS,
-        }
+        try:
+            if redis_lock:
+                acquired = lock.acquire(blocking=True)
+                if not acquired:
+                    raise WeatherAPIError(
+                        "Weather data is currently being fetched. "
+                        "Please try again shortly."
+                    )
+            else:
+                lock.acquire()
+                acquired = True
 
-        data = None
-        with WEATHER_REQUEST_LOCK:
+            # Another worker may have populated the cache while
+            # this request was waiting for the lock.
+            batch = [
+                (key, coordinates)
+                for key, coordinates in batch
+                if cache.get(key) is None
+            ]
+
+            if not batch:
+                continue
+
+            latitudes = ",".join(str(item[1][0]) for item in batch)
+            longitudes = ",".join(str(item[1][1]) for item in batch)
+
+            params = {
+                "latitude": latitudes,
+                "longitude": longitudes,
+                "hourly": "wind_speed_10m,rain,snowfall",
+                "wind_speed_unit": "mph",
+                "precipitation_unit": "inch",
+                "timeformat": "iso8601",
+                "timezone": "UTC",
+                "forecast_days": API_FORECAST_DAYS,
+            }
+
+            data = None
+
             for attempt in range(MAX_RETRIES):
                 try:
                     response = requests.get(
@@ -201,11 +264,24 @@ def get_weather_for_checkpoints(checkpoints):
                         params=params,
                         timeout=20,
                     )
+
                     if response.status_code == 429:
-                        raise WeatherAPIError(
-                            "Weather service is temporarily rate-limited. "
-                            "Please try again in a few minutes."
-                        )  
+                        if attempt == MAX_RETRIES - 1:
+                            raise WeatherAPIError(
+                                "Weather service is temporarily "
+                                "rate-limited. Please try again later."
+                            )
+
+                        time.sleep(_get_retry_delay(response, attempt))
+                        continue
+
+                    if response.status_code in (500, 502, 503, 504):
+                        if attempt == MAX_RETRIES - 1:
+                            response.raise_for_status()
+
+                        time.sleep(5 * (2**attempt))
+                        continue
+
                     response.raise_for_status()
                     data = response.json()
                     break
@@ -217,24 +293,28 @@ def get_weather_for_checkpoints(checkpoints):
                             f"{MAX_RETRIES} attempts: {exc}"
                         ) from exc
 
-                    time.sleep(5 * (2 ** attempt))
+                    time.sleep(5 * (2**attempt))
 
-        if isinstance(data, dict):
-            data = [data]
+            if isinstance(data, dict):
+                data = [data]
 
-        if not isinstance(data, list) or len(data) != len(batch):
-            raise WeatherAPIError(
-                "Weather API returned an unexpected number of locations."
-            )
+            if not isinstance(data, list) or len(data) != len(batch):
+                raise WeatherAPIError(
+                    "Weather API returned an unexpected number of locations."
+                )
 
-        for (key, _), location_data in zip(batch, data):
-            forecasts = _build_forecasts(location_data.get("hourly"))
+            for (key, _), location_data in zip(batch, data):
+                forecasts = _build_forecasts(location_data.get("hourly"))
 
-            cache.set(
-                key,
-                forecasts,
-                FORECAST_CACHE_SECONDS,
-            )
+                cache.set(
+                    key,
+                    forecasts,
+                    FORECAST_CACHE_SECONDS,
+                )
+
+        finally:
+            if acquired:
+                lock.release()
 
     results = []
 
