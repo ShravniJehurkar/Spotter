@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 import requests
 import time
 import threading
+import logging
 from timezonefinder import TimezoneFinder
 from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
@@ -12,7 +13,7 @@ from typing import Any
 timezone_finder = TimezoneFinder(in_memory=True)
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-
+logger = logging.getLogger(__name__)
 # Fetch sufficient provider data for checkpoint ETAs.
 API_FORECAST_DAYS = 5
 
@@ -179,6 +180,12 @@ def get_weather_forecast(latitude: float, longitude: float) -> dict:
                     )
 
                     if response.status_code == 429:
+                        logger.error(
+                            "Open-Meteo 429 in get_weather_forecast. "
+                            "Retry-After=%s, Response=%s",
+                            response.headers.get("Retry-After"),
+                            response.text[:500],
+                        )
                         raise WeatherAPIError(
                             "Weather service is temporarily rate-limited. "
                             "Please try again shortly."
@@ -305,6 +312,12 @@ def get_weather_for_checkpoints(checkpoints):
                     # Do not keep a Gunicorn worker sleeping
                     # when the weather provider rate-limits us.
                     if response.status_code == 429:
+                        logger.error(
+                            "Open-Meteo 429 in get_weather_for_checkpoint "
+                            "Retry-After=%s, Response=%s",
+                            response.headers.get("Retry-After"),
+                            response.text[:500],
+                        )
                         raise WeatherAPIError(
                             "Weather service is temporarily rate-limited. "
                             "Please try again shortly."
