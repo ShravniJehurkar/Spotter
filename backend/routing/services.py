@@ -1,13 +1,12 @@
-
-import json
+import time
 import requests
-from urllib.parse import quote
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 VALHALLA_URL = "https://valhalla1.openstreetmap.de/route"
 
 HEADERS = {
-    "User-Agent": "Spotter-WeatherAwareRouting/1.0"
+    "User-Agent": "Spotter-WeatherAwareRouting/1.0",
+    "X-Client-Id": "spotter-weather-aware-routing",
 }
 
 
@@ -17,7 +16,6 @@ class APIServiceError(Exception):
 
 def geocode_location(location: str) -> dict:
     """Convert a place/address into latitude and longitude."""
-
     try:
         response = requests.get(
             NOMINATIM_URL,
@@ -45,9 +43,7 @@ def geocode_location(location: str) -> dict:
     }
 
 
-def get_alternative_routes(
-    origin_lat, origin_lon, destination_lat, destination_lon
-):
+def get_alternative_routes(origin_lat, origin_lon, destination_lat, destination_lon):
     """Fetch up to three alternative truck routes from Valhalla."""
 
     payload = {
@@ -63,37 +59,54 @@ def get_alternative_routes(
         "directions_type": "none",
     }
 
-    json_payload = json.dumps(payload, separators=(",", ":"))
-    encoded_payload = quote(json_payload, safe="")
-    url = f"{VALHALLA_URL}?json={encoded_payload}"
+    last_error = None
+    data = None
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                VALHALLA_URL,
+                json=payload,
+                headers={
+                    **HEADERS,
+                    "Content-Type": "application/json",
+                },
+                timeout=(15, 60),
+            )
+            response.raise_for_status()
+            data = response.json()
+            break
 
-    try:
-        response = requests.get(
-            url,
-            headers=HEADERS,
-            timeout=60,
-        )
-        response.raise_for_status()
-        data = response.json()
+        except requests.RequestException as exc:
+            last_error = exc
 
-    except requests.RequestException as exc:
-        raise APIServiceError(f"Truck routing failed: {exc}") from exc
+            if attempt < 2:
+                time.sleep(2**attempt)
+            else:
+                raise APIServiceError(
+                    f"Truck routing provider unavailable after 3 attempts: {last_error}"
+                ) from last_error
 
+        except ValueError as exc:
+            raise APIServiceError(
+                f"Invalid response from truck routing provider: {exc}"
+            ) from exc
+    if data is None:
+        raise APIServiceError(f"Truck routing failed: {last_error}")
     if data.get("code") != "Ok":
-        raise APIServiceError(
-            data.get("error", data.get("message", "No routes found"))
-        )
+        raise APIServiceError(data.get("error", data.get("message", "No routes found")))
 
     routes = []
 
     for index, route in enumerate(data.get("routes", [])[:3]):
-        routes.append({
-            "route_id": f"route_{index + 1}",
-            "name": f"Route {chr(65 + index)}",
-            "distance_miles": round(route["distance"] / 1609.344, 2),
-            "duration_minutes": round(route["duration"] / 60, 2),
-            "geometry": route["geometry"],
-        })
+        routes.append(
+            {
+                "route_id": f"route_{index + 1}",
+                "name": f"Route {chr(65 + index)}",
+                "distance_miles": round(route["distance"] / 1609.344, 2),
+                "duration_minutes": round(route["duration"] / 60, 2),
+                "geometry": route["geometry"],
+            }
+        )
 
     if not routes:
         raise APIServiceError("No routes available.")
