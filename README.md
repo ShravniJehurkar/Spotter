@@ -156,7 +156,7 @@ spotter/
 ### 1. Clone the Repository
 
 ```bash
-git clone <https://github.com/ShravniJehurkar/Spotter.git>
+git clone https://github.com/ShravniJehurkar/Spotter.git
 cd spotter
 ```
 
