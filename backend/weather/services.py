@@ -9,6 +9,7 @@ from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
 from email.utils import parsedate_to_datetime
 from typing import Any
+
 timezone_finder = TimezoneFinder(in_memory=True)
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -206,7 +207,7 @@ def get_weather_for_checkpoints(checkpoints):
         lock_key = f"spotter_weather_lock_{lock_hash}"
         redis_lock: Any = getattr(cache, "lock", None)
         lock: Any
-        
+
         if callable(redis_lock):
             lock = redis_lock(
                 lock_key,
@@ -262,24 +263,22 @@ def get_weather_for_checkpoints(checkpoints):
                     response = requests.get(
                         OPEN_METEO_URL,
                         params=params,
-                        timeout=20,
+                        timeout=(5, 15),
                     )
 
+                    # Do not keep a Gunicorn worker sleeping
+                    # when the weather provider rate-limits us.
                     if response.status_code == 429:
-                        if attempt == MAX_RETRIES - 1:
-                            raise WeatherAPIError(
-                                "Weather service is temporarily "
-                                "rate-limited. Please try again later."
-                            )
-
-                        time.sleep(_get_retry_delay(response, attempt))
-                        continue
+                        raise WeatherAPIError(
+                            "Weather service is temporarily rate-limited. "
+                            "Please try again shortly."
+                        )
 
                     if response.status_code in (500, 502, 503, 504):
                         if attempt == MAX_RETRIES - 1:
                             response.raise_for_status()
 
-                        time.sleep(5 * (2**attempt))
+                        time.sleep(1 * (2**attempt))
                         continue
 
                     response.raise_for_status()
@@ -293,7 +292,7 @@ def get_weather_for_checkpoints(checkpoints):
                             f"{MAX_RETRIES} attempts: {exc}"
                         ) from exc
 
-                    time.sleep(5 * (2**attempt))
+                    time.sleep(1 * (2**attempt))
 
             if isinstance(data, dict):
                 data = [data]
