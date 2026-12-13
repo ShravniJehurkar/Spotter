@@ -3,10 +3,11 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import requests
 import time
-
+from timezonefinder import TimezoneFinder
 from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
 
+timezone_finder = TimezoneFinder(in_memory=True)
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
@@ -21,52 +22,28 @@ FORECAST_CACHE_SECONDS = 1800
 
 BATCH_SIZE = 5
 MAX_RETRIES = 3
-
-
 class WeatherAPIError(Exception):
     pass
 
 
 def get_location_timezone(latitude, longitude):
-    """Get the IANA timezone for a geographic location."""
+    """Get the IANA timezone using geographic coordinates."""
 
     key = f"spotter_timezone_{latitude:.4f}_{longitude:.4f}"
     timezone_name = cache.get(key)
 
     if timezone_name is None:
-        try:
-            response = requests.get(
-                OPEN_METEO_URL,
-                params={
-                    "latitude": latitude,
-                    "longitude": longitude,
-                    "current": "temperature_2m",
-                    "timezone": "auto",
-                    "forecast_days": 1,
-                },
-                timeout=30,
+        timezone_name = timezone_finder.timezone_at(
+            lat=latitude,
+            lng=longitude,
+        )
+
+        if not timezone_name:
+            raise WeatherAPIError(
+                "Could not determine timezone for origin."
             )
-            response.raise_for_status()
 
-            data = response.json()
-            timezone_name = data.get("timezone")
-
-            if not timezone_name:
-                raise WeatherAPIError(
-                    "Could not determine origin timezone."
-                )
-
-            ZoneInfo(timezone_name)
-
-        except requests.RequestException as exc:
-            raise WeatherAPIError(
-                f"Timezone lookup failed: {exc}"
-            ) from exc
-
-        except (KeyError, ValueError) as exc:
-            raise WeatherAPIError(
-                "Invalid timezone returned by weather service."
-            ) from exc
+        ZoneInfo(timezone_name)
 
         cache.set(
             key,
@@ -75,7 +52,6 @@ def get_location_timezone(latitude, longitude):
         )
 
     return timezone_name
-
 
 def convert_origin_local_to_utc(departure_time, origin):
     """Convert origin-local departure time to UTC."""
