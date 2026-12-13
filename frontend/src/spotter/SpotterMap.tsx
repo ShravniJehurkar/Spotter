@@ -74,6 +74,7 @@ export interface RouteAnalysisResponse {
     display_name: string;
     latitude: number;
     longitude: number;
+    timezone: string;
   };
   destination: {
     display_name: string;
@@ -104,6 +105,11 @@ function formatDuration(minutes: number) {
   const remainingMinutes = Math.round(minutes % 60);
 
   return `${hours}h ${remainingMinutes}m`;
+}
+function parseForecastTimestamp(timestamp: string): Date {
+  const hasTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp);
+
+  return new Date(hasTimezone ? timestamp : `${timestamp}Z`);
 }
 function getForecastTimeline(analysis: RouteAnalysisResponse | null) {
   const checkpoint = analysis?.routes?.[0]?.checkpoints?.[0];
@@ -152,6 +158,8 @@ function findNearestCoordinateIndex(
 export default function SpotterMap({ analysis = null }: SpotterMapProps) {
   const mapContainer = useRef<HTMLDivElement | null>(null);
   const mapInstance = useRef<MapLibreMap | null>(null);
+  const activePopup = useRef<Popup | null>(null);
+  const activeCheckpointKey = useRef<string | null>(null);
   const [mapReady, setMapReady] = useState(false);
   const [selectedHour, setSelectedHour] = useState(0);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
@@ -315,6 +323,7 @@ export default function SpotterMap({ analysis = null }: SpotterMapProps) {
             checkpoint_id: checkpoint.checkpoint_id,
             distance: checkpoint.distance_from_start_miles,
             arrival: checkpoint.estimated_arrival_time,
+            forecast_time: checkpoint.weather.forecast_time,
             wind: checkpoint.weather.wind_mph,
             rain: checkpoint.weather.rain_inches,
             snow: checkpoint.weather.snow_inches,
@@ -428,25 +437,55 @@ export default function SpotterMap({ analysis = null }: SpotterMapProps) {
       if (!feature?.properties) return;
 
       const properties = feature.properties;
+      activeCheckpointKey.current = `${properties.route_name}:${properties.checkpoint_id}`;
+
+      activePopup.current?.remove();
       const coordinates = (feature.geometry as Point).coordinates as [
         number,
         number,
       ];
 
-      new Popup()
+      activePopup.current = new Popup()
         .setLngLat(coordinates)
         .setHTML(
           `
-          <div style="font-family: sans-serif; min-width: 190px; color: #111">
-            <strong>${properties.route_name} · Checkpoint ${properties.checkpoint_id}</strong>
-            <p>Distance: ${Number(properties.distance).toFixed(1)} miles</p>
-            <p>Risk: <strong>${properties.risk}</strong></p>
-            <p>Wind: ${properties.wind} mph</p>
-            <p>Rain: ${properties.rain} in/hr</p>
-            <p>Snow: ${properties.snow} in/hr</p>
-            <p>ETA: ${new Date(properties.arrival).toLocaleString()}</p>
-          </div>
-        `,
+              <div style="font-family: sans-serif; min-width: 210px; color: #111">
+                <strong>${properties.route_name} · Checkpoint ${properties.checkpoint_id}</strong>
+
+                <p>Distance: ${Number(properties.distance).toFixed(1)} miles</p>
+
+                <p>Risk: <strong>${properties.risk}</strong></p>
+
+                <p>Wind: ${properties.wind} mph</p>
+                <p>Rain: ${properties.rain} in/hr</p>
+                <p>Snow: ${properties.snow} in/hr</p>
+
+                <hr style="margin: 8px 0; border-color: #ddd" />
+
+                <p>
+                  <strong>Estimated arrival:</strong>
+                  ${parseForecastTimestamp(properties.arrival).toLocaleString(
+                    "en-US",
+                    {
+                      timeZone: analysis.origin.timezone,
+                      dateStyle: "medium",
+                      timeStyle: "short",
+                    },
+                  )}
+                </p>
+
+                <p>
+                  <strong>Weather forecast:</strong>
+                  ${parseForecastTimestamp(
+                    properties.forecast_time,
+                  ).toLocaleString("en-US", {
+                    timeZone: analysis.origin.timezone,
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}
+                </p>
+              </div>
+            `,
         )
         .addTo(map);
     });
@@ -538,6 +577,7 @@ export default function SpotterMap({ analysis = null }: SpotterMapProps) {
               checkpoint_id: checkpoint.checkpoint_id,
               distance: checkpoint.distance_from_start_miles,
               arrival: checkpoint.estimated_arrival_time,
+              forecast_time: forecast?.time ?? checkpoint.weather.forecast_time,
               wind: weather.wind_mph,
               rain: weather.rain_inches,
               snow: weather.snow_inches,
@@ -558,6 +598,46 @@ export default function SpotterMap({ analysis = null }: SpotterMapProps) {
     };
 
     source.setData(checkpointData);
+    const popup = activePopup.current;
+    const activeKey = activeCheckpointKey.current;
+
+    if (popup?.isOpen() && activeKey) {
+      const updatedFeature = checkpointFeatures.find(
+        (item) =>
+          `${item.properties?.route_name}:${item.properties?.checkpoint_id}` ===
+          activeKey,
+      );
+
+      if (updatedFeature?.properties) {
+        const p = updatedFeature.properties;
+
+        popup.setHTML(`
+      <div style="font-family:sans-serif; min-width:210px; color:#111">
+        <strong>${p.route_name} · Checkpoint ${p.checkpoint_id}</strong>
+        <p>Distance: ${Number(p.distance).toFixed(1)} miles</p>
+        <p>Risk: <strong>${p.risk}</strong></p>
+        <p>Wind: ${p.wind} mph</p>
+        <p>Rain: ${p.rain} in/hr</p>
+        <p>Snow: ${p.snow} in/hr</p>
+        <hr style="margin:8px 0; border-color:#ddd" />
+        <p><strong>Estimated arrival:</strong> ${parseForecastTimestamp(
+          String(p.arrival),
+        ).toLocaleString("en-US", {
+          timeZone: analysis.origin.timezone,
+          dateStyle: "medium",
+          timeStyle: "short",
+        })}</p>
+        <p><strong>Weather forecast:</strong> ${parseForecastTimestamp(
+          String(p.forecast_time),
+        ).toLocaleString("en-US", {
+          timeZone: analysis.origin.timezone,
+          dateStyle: "medium",
+          timeStyle: "short",
+        })}</p>
+      </div>
+    `);
+      }
+    }
   }, [analysis, mapReady, selectedHour]);
 
   // Update the continuous weather-risk corridor.
@@ -719,7 +799,14 @@ export default function SpotterMap({ analysis = null }: SpotterMapProps) {
               </div>
 
               <p className="mt-3 text-xs text-gray-700">
-                {new Date(selectedForecast.time).toLocaleString()}
+                {parseForecastTimestamp(selectedForecast.time).toLocaleString(
+                  "en-US",
+                  {
+                    timeZone: analysis.origin.timezone,
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  },
+                )}
               </p>
 
               <div className="mt-3 grid grid-cols-3 gap-2 text-xs text-gray-700">

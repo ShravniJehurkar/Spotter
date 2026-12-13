@@ -13,7 +13,7 @@ timezone_finder = TimezoneFinder(in_memory=True)
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 # Fetch sufficient provider data for checkpoint ETAs.
-API_FORECAST_DAYS = 2
+API_FORECAST_DAYS = 5
 
 # The dashboard forecast timeline is strictly 0–48 hours from departure.
 FORECAST_HOURS = 48
@@ -102,7 +102,7 @@ def _build_forecasts(hourly):
 
 
 def _weather_cache_key(latitude, longitude):
-    return f"spotter_weather_2d_" f"{latitude:.4f}_{longitude:.4f}"
+    return f"spotter_weather_5d_" f"{latitude:.4f}_{longitude:.4f}"
 
 
 def get_weather_forecast(latitude: float, longitude: float) -> dict:
@@ -201,25 +201,11 @@ def get_weather_for_checkpoints(checkpoints):
                         params=params,
                         timeout=20,
                     )
-
                     if response.status_code == 429:
-                        if attempt == MAX_RETRIES - 1:
-                            raise WeatherAPIError(
-                                "Open-Meteo rate limit exceeded. "
-                                "Please try again later."
-                            )
-
-                        retry_after = response.headers.get("Retry-After")
-
-                        wait_time = (
-                            int(retry_after)
-                            if retry_after and retry_after.isdigit()
-                            else 15 * (2 ** attempt)
-                        )
-
-                        time.sleep(wait_time)
-                        continue
-
+                        raise WeatherAPIError(
+                            "Weather service is temporarily rate-limited. "
+                            "Please try again in a few minutes."
+                        )  
                     response.raise_for_status()
                     data = response.json()
                     break
@@ -331,7 +317,6 @@ def attach_weather_to_checkpoints(checkpoints, departure_time):
 
             if departure_utc <= forecast_time <= forecast_end:
                 hourly_forecasts.append(hour)
-
         arrival_time = datetime.fromisoformat(checkpoint["estimated_arrival_time"])
 
         weather = get_weather_at_time(

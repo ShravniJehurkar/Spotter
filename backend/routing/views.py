@@ -3,13 +3,15 @@ from weather.services import WeatherAPIError
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-
+from timezonefinder import TimezoneFinder
 from .services import (
     geocode_location,
     get_alternative_routes,
     APIServiceError,
 )
 from .processor import process_routes
+
+timezone_finder = TimezoneFinder(in_memory=True)
 
 
 class RouteSearchView(APIView):
@@ -27,7 +29,15 @@ class RouteSearchView(APIView):
         try:
             origin = geocode_location(origin_name)
             destination = geocode_location(destination_name)
+            origin_timezone = timezone_finder.timezone_at(
+                lat=origin["latitude"],
+                lng=origin["longitude"],
+            )
 
+            if not origin_timezone:
+                raise ValueError("Could not determine the origin timezone.")
+
+            origin["timezone"] = origin_timezone
             routes = get_alternative_routes(
                 origin["latitude"],
                 origin["longitude"],
@@ -35,12 +45,14 @@ class RouteSearchView(APIView):
                 destination["longitude"],
             )
 
-            return Response({
-                "origin": origin,
-                "destination": destination,
-                "routes": routes,
-                "route_count": len(routes),
-            })
+            return Response(
+                {
+                    "origin": origin,
+                    "destination": destination,
+                    "routes": routes,
+                    "route_count": len(routes),
+                }
+            )
 
         except APIServiceError as exc:
             return Response(
@@ -78,7 +90,15 @@ class RouteAnalysisView(APIView):
 
             origin = geocode_location(origin_name)
             destination = geocode_location(destination_name)
+            origin_timezone = timezone_finder.timezone_at(
+                lat=origin["latitude"],
+                lng=origin["longitude"],
+            )
 
+            if not origin_timezone:
+                raise ValueError("Could not determine the origin timezone.")
+
+            origin["timezone"] = origin_timezone
             result = process_routes(
                 origin=origin,
                 destination=destination,
@@ -87,11 +107,13 @@ class RouteAnalysisView(APIView):
                 interval_miles=interval_miles,
             )
 
-            return Response({
-                "origin": origin,
-                "destination": destination,
-                **result,
-            })
+            return Response(
+                {
+                    "origin": origin,
+                    "destination": destination,
+                    **result,
+                }
+            )
 
         except (ValueError, TypeError) as exc:
             return Response(
