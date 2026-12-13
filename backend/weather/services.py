@@ -1,8 +1,9 @@
-
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import requests
 import time
+import threading
+
 from timezonefinder import TimezoneFinder
 from django.core.cache import cache
 from risk_engine.classifier import classify_checkpoint
@@ -12,7 +13,7 @@ timezone_finder = TimezoneFinder(in_memory=True)
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 # Fetch sufficient provider data for checkpoint ETAs.
-API_FORECAST_DAYS = 16
+API_FORECAST_DAYS = 2
 
 # The dashboard forecast timeline is strictly 0–48 hours from departure.
 FORECAST_HOURS = 48
@@ -22,6 +23,8 @@ FORECAST_CACHE_SECONDS = 1800
 
 BATCH_SIZE = 5
 MAX_RETRIES = 3
+WEATHER_REQUEST_LOCK = threading.Lock()
+
 class WeatherAPIError(Exception):
     pass
 
@@ -39,9 +42,7 @@ def get_location_timezone(latitude, longitude):
         )
 
         if not timezone_name:
-            raise WeatherAPIError(
-                "Could not determine timezone for origin."
-            )
+            raise WeatherAPIError("Could not determine timezone for origin.")
 
         ZoneInfo(timezone_name)
 
@@ -52,6 +53,7 @@ def get_location_timezone(latitude, longitude):
         )
 
     return timezone_name
+
 
 def convert_origin_local_to_utc(departure_time, origin):
     """Convert origin-local departure time to UTC."""
@@ -66,9 +68,7 @@ def convert_origin_local_to_utc(departure_time, origin):
 
     origin_timezone = ZoneInfo(timezone_name)
 
-    return departure_time.replace(
-        tzinfo=origin_timezone
-    ).astimezone(timezone.utc)
+    return departure_time.replace(tzinfo=origin_timezone).astimezone(timezone.utc)
 
 
 def _build_forecasts(hourly):
@@ -85,14 +85,10 @@ def _build_forecasts(hourly):
 
     for field in required_fields:
         if field not in hourly:
-            raise WeatherAPIError(
-                f"Weather response is missing {field}."
-            )
+            raise WeatherAPIError(f"Weather response is missing {field}.")
 
         if len(hourly[field]) != len(hourly["time"]):
-            raise WeatherAPIError(
-                f"Incomplete hourly weather data for {field}."
-            )
+            raise WeatherAPIError(f"Incomplete hourly weather data for {field}.")
 
     return [
         {
@@ -106,10 +102,7 @@ def _build_forecasts(hourly):
 
 
 def _weather_cache_key(latitude, longitude):
-    return (
-        f"spotter_weather_16d_"
-        f"{latitude:.4f}_{longitude:.4f}"
-    )
+    return f"spotter_weather_2d_" f"{latitude:.4f}_{longitude:.4f}"
 
 
 def get_weather_forecast(latitude: float, longitude: float) -> dict:
@@ -139,9 +132,7 @@ def get_weather_forecast(latitude: float, longitude: float) -> dict:
             data = response.json()
 
         except requests.RequestException as exc:
-            raise WeatherAPIError(
-                f"Weather request failed: {exc}"
-            ) from exc
+            raise WeatherAPIError(f"Weather request failed: {exc}") from exc
 
         forecasts = _build_forecasts(data.get("hourly"))
 
@@ -184,15 +175,11 @@ def get_weather_for_checkpoints(checkpoints):
     locations = list(missing_locations.items())
 
     for start in range(0, len(locations), BATCH_SIZE):
-        batch = locations[start:start + BATCH_SIZE]
+        batch = locations[start : start + BATCH_SIZE]
 
-        latitudes = ",".join(
-            str(item[1][0]) for item in batch
-        )
+        latitudes = ",".join(str(item[1][0]) for item in batch)
 
-        longitudes = ",".join(
-            str(item[1][1]) for item in batch
-        )
+        longitudes = ",".join(str(item[1][1]) for item in batch)
 
         params = {
             "latitude": latitudes,
@@ -206,27 +193,45 @@ def get_weather_for_checkpoints(checkpoints):
         }
 
         data = None
+        with WEATHER_REQUEST_LOCK:
+            for attempt in range(MAX_RETRIES):
+                try:
+                    response = requests.get(
+                        OPEN_METEO_URL,
+                        params=params,
+                        timeout=60,
+                    )
 
-        for attempt in range(MAX_RETRIES):
-            try:
-                response = requests.get(
-                    OPEN_METEO_URL,
-                    params=params,
-                    timeout=60,
-                )
+                    if response.status_code == 429:
+                        if attempt == MAX_RETRIES - 1:
+                            raise WeatherAPIError(
+                                "Open-Meteo rate limit exceeded. "
+                                "Please try again later."
+                            )
 
-                response.raise_for_status()
-                data = response.json()
-                break
+                        retry_after = response.headers.get("Retry-After")
 
-            except requests.RequestException as exc:
-                if attempt == MAX_RETRIES - 1:
-                    raise WeatherAPIError(
-                        f"Weather request failed after "
-                        f"{MAX_RETRIES} attempts: {exc}"
-                    ) from exc
+                        wait_time = (
+                            int(retry_after)
+                            if retry_after and retry_after.isdigit()
+                            else 15 * (2 ** attempt)
+                        )
 
-                time.sleep(2 ** attempt)
+                        time.sleep(wait_time)
+                        continue
+
+                    response.raise_for_status()
+                    data = response.json()
+                    break
+
+                except requests.RequestException as exc:
+                    if attempt == MAX_RETRIES - 1:
+                        raise WeatherAPIError(
+                            f"Weather request failed after "
+                            f"{MAX_RETRIES} attempts: {exc}"
+                        ) from exc
+
+                    time.sleep(5 * (2 ** attempt))
 
         if isinstance(data, dict):
             data = [data]
@@ -237,9 +242,7 @@ def get_weather_for_checkpoints(checkpoints):
             )
 
         for (key, _), location_data in zip(batch, data):
-            forecasts = _build_forecasts(
-                location_data.get("hourly")
-            )
+            forecasts = _build_forecasts(location_data.get("hourly"))
 
             cache.set(
                 key,
@@ -253,16 +256,16 @@ def get_weather_for_checkpoints(checkpoints):
         forecasts = cache.get(key)
 
         if forecasts is None:
-            raise WeatherAPIError(
-                "Cached weather forecast could not be retrieved."
-            )
+            raise WeatherAPIError("Cached weather forecast could not be retrieved.")
 
-        results.append({
-            "checkpoint_id": checkpoint["checkpoint_id"],
-            "latitude": checkpoint["latitude"],
-            "longitude": checkpoint["longitude"],
-            "forecasts": forecasts,
-        })
+        results.append(
+            {
+                "checkpoint_id": checkpoint["checkpoint_id"],
+                "latitude": checkpoint["latitude"],
+                "longitude": checkpoint["longitude"],
+                "forecasts": forecasts,
+            }
+        )
 
     return results
 
@@ -280,25 +283,17 @@ def get_weather_at_time(forecast, arrival_time):
     available = []
 
     for item in forecast["forecasts"]:
-        forecast_time = datetime.fromisoformat(
-            item["time"].replace("Z", "+00:00")
-        )
+        forecast_time = datetime.fromisoformat(item["time"].replace("Z", "+00:00"))
 
         if forecast_time.tzinfo is None:
-            forecast_time = forecast_time.replace(
-                tzinfo=timezone.utc
-            )
+            forecast_time = forecast_time.replace(tzinfo=timezone.utc)
 
-        difference = abs(
-            (forecast_time - target).total_seconds()
-        )
+        difference = abs((forecast_time - target).total_seconds())
 
         available.append((difference, item))
 
     if not available:
-        raise WeatherAPIError(
-            "No forecast data available."
-        )
+        raise WeatherAPIError("No forecast data available.")
 
     difference, closest = min(
         available,
@@ -306,9 +301,7 @@ def get_weather_at_time(forecast, arrival_time):
     )
 
     if difference > 3600:
-        raise WeatherAPIError(
-            "No forecast available within one hour of arrival time."
-        )
+        raise WeatherAPIError("No forecast available within one hour of arrival time.")
 
     return closest
 
@@ -318,15 +311,11 @@ def attach_weather_to_checkpoints(checkpoints, departure_time):
     checkpoint_forecasts = get_weather_for_checkpoints(checkpoints)
 
     if departure_time.tzinfo is None:
-        raise WeatherAPIError(
-            "Departure time must be timezone-aware."
-        )
+        raise WeatherAPIError("Departure time must be timezone-aware.")
 
     departure_utc = departure_time.astimezone(timezone.utc)
 
-    forecast_end = departure_utc + timedelta(
-        hours=FORECAST_HOURS
-    )
+    forecast_end = departure_utc + timedelta(hours=FORECAST_HOURS)
 
     for checkpoint, forecast in zip(
         checkpoints,
@@ -335,21 +324,15 @@ def attach_weather_to_checkpoints(checkpoints, departure_time):
         hourly_forecasts = []
 
         for hour in forecast["forecasts"]:
-            forecast_time = datetime.fromisoformat(
-                hour["time"].replace("Z", "+00:00")
-            )
+            forecast_time = datetime.fromisoformat(hour["time"].replace("Z", "+00:00"))
 
             if forecast_time.tzinfo is None:
-                forecast_time = forecast_time.replace(
-                    tzinfo=timezone.utc
-                )
+                forecast_time = forecast_time.replace(tzinfo=timezone.utc)
 
             if departure_utc <= forecast_time <= forecast_end:
                 hourly_forecasts.append(hour)
 
-        arrival_time = datetime.fromisoformat(
-            checkpoint["estimated_arrival_time"]
-        )
+        arrival_time = datetime.fromisoformat(checkpoint["estimated_arrival_time"])
 
         weather = get_weather_at_time(
             {"forecasts": forecast["forecasts"]},
